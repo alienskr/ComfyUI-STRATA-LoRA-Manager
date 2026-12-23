@@ -33,34 +33,47 @@ const copy = structuredClone,
       .replace(/\.[^.]+$/, ""),
   dir = (i) => (i.includes("/") ? i.slice(0, i.lastIndexOf("/")) : "根目录");
 let files = [];
-const covers = new Map();
-const noCover = new Set();
+let scanVersion = 0;
+let covers = new Map();
+const noCover = new Map();
+const patterns = new Map();
 async function loadCoverPaths() {
-  covers.clear();
+  const next = new Map();
   try {
     const response = await api.fetchApi("/experiment/models/loras");
     if (!response.ok) return;
     for (const entry of await response.json()) {
       const file = entry.name.replaceAll("\\", "/");
-      if (!covers.has(file))
-        covers.set(
+      if (!next.has(file))
+        next.set(
           file,
           api.apiURL(
             "/experiment/models/preview/loras/" +
               entry.pathIndex +
               "/" +
-              file.split("/").map(encodeURIComponent).join("/"),
+              file.split("/").map(encodeURIComponent).join("/") +
+              "?v=" +
+              encodeURIComponent(entry.modified ?? 0),
           ),
         );
     }
+    covers = next;
+    for (const [url, until] of noCover)
+      if (until <= Date.now()) noCover.delete(url);
   } catch {
     /* Some ComfyUI versions expose only the filename list. */
   }
 }
 async function scan() {
+  const version = ++scanVersion;
   const response = await api.fetchApi("/models/loras");
   if (!response.ok) throw Error("无法读取 ComfyUI 模型目录");
-  files = (await response.json()).map((path) => path.replaceAll("\\", "/"));
+  const next = (await response.json()).map((path) =>
+    path.replaceAll("\\", "/"),
+  );
+  if (version !== scanVersion) return;
+  if (next.length !== files.length || next.some((path, i) => path !== files[i]))
+    files = next;
 }
 
 const keys = [
@@ -240,6 +253,7 @@ function createWidget(owner, field) {
   const removed = owner.onRemoved;
   owner.onRemoved = function (...args) {
     observer.disconnect();
+    releaseLibrary();
     libraryEvents.removeEventListener("change", onLibraryChange);
     clearTimeout(timer);
     return removed?.apply(this, args);
@@ -386,8 +400,14 @@ function createWidget(owner, field) {
       if (!box.matches(":popover-open")) return;
       const rect = anchor.getBoundingClientRect();
       const width = anchor.offsetWidth;
-      if (!width || !rect.width || rect.bottom <= 0 || rect.top >= innerHeight ||
-          rect.right <= 0 || rect.left >= innerWidth) {
+      if (
+        !width ||
+        !rect.width ||
+        rect.bottom <= 0 ||
+        rect.top >= innerHeight ||
+        rect.right <= 0 ||
+        rect.left >= innerWidth
+      ) {
         box.remove();
         return;
       }
@@ -402,9 +422,13 @@ function createWidget(owner, field) {
       box.style.scale = String(scale);
       box.style.maxHeight = Math.min(310, Math.max(48, room / scale)) + "px";
       const height = box.offsetHeight * scale;
-      const top = below >= height || below >= above
-        ? rect.bottom + gap : rect.top - gap - height;
-      box.style.left = Math.max(margin, Math.min(rect.left, innerWidth - menuWidth - margin)) + "px";
+      const top =
+        below >= height || below >= above
+          ? rect.bottom + gap
+          : rect.top - gap - height;
+      box.style.left =
+        Math.max(margin, Math.min(rect.left, innerWidth - menuWidth - margin)) +
+        "px";
       box.style.top = top + "px";
       requestAnimationFrame(positionMenu);
     }
@@ -460,41 +484,142 @@ function createWidget(owner, field) {
     hide(ed);
   }
 
-  async function library() {
-    try {
-      await Promise.all([scan(), loadCoverPaths()]);
-    } catch (e) {
-      return notice(e.message);
-    }
+  // Keep button indexes tied to this dialog's snapshot during background scans.
+  let gridKey,
+    catalog,
+    fileIndex,
+    coverObserver,
+    generation = 0,
+    coverTimer;
+  const visible = new Set();
+  const thumbnails = new Map();
+  function releaseLibrary() {
+    generation++;
+    clearTimeout(coverTimer);
+    coverObserver?.disconnect();
+    visible.clear();
+  }
+  function updateCatalog() {
+    gridKey = null;
+    catalog = files;
+    fileIndex = new Map(catalog.map((file, i) => [file, i]));
+    const folders = new Set(catalog.map(dir));
+    const select = $("#dir"),
+      previous = select.value;
+    select.innerHTML =
+      '<option value="">全部目录</option>' +
+      [...folders].map((d) => "<option>" + esc(d) + "</option>").join("");
+    if (folders.has(previous)) select.value = previous;
+    for (const file of selected)
+      if (!fileIndex.has(file)) selected.delete(file);
+  }
+  function library() {
     if (!host.isConnected || (!direct && !ed.open) || lib.open) return;
-    draw();
-    if (ed.open) refresh();
+    const token = ++generation;
     selected = new Set();
     filter = "全部";
-    lib.innerHTML =
-      head("LORA LIBRARY", "LoRA 模型库") +
-      `<div class="flex tools"><input type="search" id="search" placeholder="搜索名称或路径…" aria-label="搜索模型"><select id="dir" aria-label="目录"><option value="">全部目录</option>${[...new Set(files.map(dir))].map((d) => "<option>" + esc(d) + "</option>").join("")}</select></div><div class="flex tabs"></div><div id="grid"></div><footer><small id="total"></small><i></i>${btn("cancel", "取消", "flat")}${btn("apply", "", "primary")}</footer>`;
-    lib.showModal();
+    if (!coverObserver) {
+      lib.innerHTML =
+        head("LORA LIBRARY", "LoRA 模型库") +
+        `<div class="flex tools"><input type="search" id="search" placeholder="搜索名称或路径…" aria-label="搜索模型"><select id="dir" aria-label="目录"><option value="">全部目录</option></select></div><div class="flex tabs"></div><div id="grid"></div><footer><small id="total"></small><i></i>${btn("cancel", "取消", "flat")}${btn("apply", "", "primary")}</footer>`;
+
+      lib.addEventListener("close", () => {
+        if (!lib.open) releaseLibrary();
+      });
+      coverObserver = new IntersectionObserver(
+        (entries) => {
+          for (const { target: box, isIntersecting } of entries) {
+            if (!lib.open || !box.isConnected || !isIntersecting) {
+              visible.delete(box);
+              box.replaceChildren();
+              continue;
+            }
+            visible.add(box);
+            const i = Number(box.dataset.index);
+            box.style.backgroundImage = art(i);
+            if (!coverTimer) showCover(box);
+          }
+        },
+        { root: $("#grid") },
+      );
+    }
+    $("#search").value = "";
+    $("#dir").value = "";
+    if (catalog !== files) updateCatalog();
     grid();
-    $("#search").focus();
+    lib.showModal();
+    $("#grid").scrollTop = 0;
+    $("#search").focus({ preventScroll: true });
     enter(lib);
+
+    // The startup catalog is usable immediately, even on slow model drives.
+    const active = () =>
+      token === generation && lib.open && !lib.closing && host.isConnected;
+    scan()
+      .then(() => {
+        if (!active() || catalog === files) return;
+        updateCatalog();
+        grid();
+        draw();
+        if (ed.open) refresh();
+      })
+      .catch((e) => {
+        if (active()) notice(e.message);
+      });
+    coverTimer = setTimeout(async () => {
+      if (!active()) return;
+      await loadCoverPaths();
+      if (!active()) return;
+      coverTimer = null;
+      visible.forEach(showCover);
+    }, 180);
+  }
+  function showCover(box) {
+    const url = covers.get(catalog[Number(box.dataset.index)]);
+    if (!url || noCover.get(url) > Date.now()) return;
+    let img = thumbnails.get(url);
+    if (!img) {
+      img = new Image();
+      img.alt = "";
+      img.decoding = "async";
+      img.onload = () => {
+        img.style.opacity = 1;
+      };
+      img.onerror = () => {
+        noCover.set(url, Date.now() + 60000);
+        thumbnails.delete(url);
+        img.remove();
+      };
+      img.src = url;
+    }
+    // Reuse decoded thumbnails without holding a whole library in memory.
+    thumbnails.delete(url);
+    thumbnails.set(url, img);
+    if (thumbnails.size > 48) thumbnails.delete(thumbnails.keys().next().value);
+    box.replaceChildren(img);
   }
   function art(i) {
+    // The pattern repeats every 360 indices.
+    i %= 360;
+    if (patterns.has(i)) return patterns.get(i);
     let c = ["#edcc77", "#95b6cf", "#cb9e95", "#a9bba3", "#bab0cc"][i % 5];
-    return `<div class="art"><svg viewBox="0 0 170 95" fill="none" stroke="${c}">${Array.from({ length: 15 }, (_, k) => `<g transform="translate(85 48) rotate(${k * (3 + (i % 8)) + i * 13}) scale(${1 - k * 0.046})">${i % 3 === 0 ? '<rect x="-45" y="-31" width="90" height="62"/>' : i % 3 === 1 ? '<ellipse rx="54" ry="23"/>' : '<path d="M0 -52L53 33H-53Z"/>'}</g>`).join("")}</svg></div>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 95" fill="none" stroke="${c}">${Array.from({ length: 15 }, (_, k) => `<g transform="translate(85 48) rotate(${k * (3 + (i % 8)) + i * 13}) scale(${1 - k * 0.046})">${i % 3 === 0 ? '<rect x="-45" y="-31" width="90" height="62"/>' : i % 3 === 1 ? '<ellipse rx="54" ry="23"/>' : '<path d="M0 -52L53 33H-53Z"/>'}</g>`).join("")}</svg>`;
+    const image = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+    patterns.set(i, image);
+    return image;
   }
   function grid() {
+    coverObserver.disconnect();
+    visible.clear();
     const added = (direct ? current : draft).rows.map((r) => r.id),
       q = $("#search").value.toLowerCase(),
       d = $("#dir").value;
     let list =
       { 收藏: db.fav, 最近: db.recent, 已添加: added }[filter] ||
-      [...new Set([...ids, ...files])].filter(Boolean);
+      [...new Set([...ids, ...catalog])].filter(Boolean);
     list = list.filter(
       (i) =>
-        files.includes(i) &&
-        (!d || dir(i) === d) &&
-        i.toLowerCase().includes(q),
+        fileIndex.has(i) && (!d || dir(i) === d) && i.toLowerCase().includes(q),
     );
     $(".tabs").innerHTML =
       ["全部", "收藏", "最近", "已添加"]
@@ -502,31 +627,21 @@ function createWidget(owner, field) {
         .join("") +
       "<i></i>" +
       btn("view", ic(view === "grid" ? "list" : "grid"), "", "切换列表 / 网格");
-    $("#grid").className = view;
-    $("#grid").innerHTML =
-      list
-        .map(
-          (i) =>
-            `<div class="card"><button title="${esc(i)}" data-a="select:${files.indexOf(i)}" class="${selected.has(i) ? "chosen" : ""}" ${added.includes(i) ? "disabled" : ""}>${view === "grid" ? art(files.indexOf(i)) : ""}<b class="truncate">${esc(name(i))}</b><small class="truncate">${esc(dir(i))}</small></button>${btn("fav:" + files.indexOf(i), db.fav.includes(i) ? "★" : "☆", "star " + (db.fav.includes(i) ? "fav" : ""), "收藏模型")}${added.includes(i) ? '<span class="added">已添加</span>' : ""}</div>`,
-        )
-        .join("") || "<p>没有匹配的模型</p>";
+    const key = JSON.stringify([view, list, added, db.fav, [...selected]]);
+    if (gridKey !== key) {
+      gridKey = key;
+      $("#grid").className = view;
+      $("#grid").innerHTML =
+        list
+          .map(
+            (i) =>
+              `<div class="card"><button title="${esc(i)}" data-a="select:${fileIndex.get(i)}" class="${selected.has(i) ? "chosen" : ""}" ${added.includes(i) ? "disabled" : ""}>${view === "grid" ? `<div class="art" data-index="${fileIndex.get(i)}"></div>` : ""}<b class="truncate">${esc(name(i))}</b><small class="truncate">${esc(dir(i))}</small></button>${btn("fav:" + fileIndex.get(i), db.fav.includes(i) ? "★" : "☆", "star " + (db.fav.includes(i) ? "fav" : ""), "收藏模型")}${added.includes(i) ? '<span class="added">已添加</span>' : ""}</div>`,
+          )
+          .join("") || "<p>没有匹配的模型</p>";
+    }
     if (view === "grid") {
-      for (const box of $("#grid").querySelectorAll(".art")) {
-        const file = files[Number(box.parentElement.dataset.a.split(":")[1])];
-        if (!covers.has(file) || noCover.has(file)) continue;
-        const img = new Image();
-        img.alt = "";
-        img.loading = "lazy";
-        img.onload = () => {
-          img.style.opacity = 1;
-        };
-        img.onerror = () => {
-          noCover.add(file);
-          img.remove();
-        };
-        img.src = covers.get(file);
-        box.append(img);
-      }
+      for (const box of $("#grid").querySelectorAll(".art"))
+        coverObserver.observe(box);
     }
     $("#total").textContent = list.length + " 个模型";
     updateSelection();
@@ -539,7 +654,7 @@ function createWidget(owner, field) {
   root.addEventListener("click", (e) => {
     const b = e.target.closest("button"),
       [a, v] = (b?.dataset.a || "").split(":"),
-      k = ["select", "fav"].includes(a) ? files[Number(v)] : Number(v),
+      k = ["select", "fav"].includes(a) ? catalog[Number(v)] : Number(v),
       dlg = b?.closest("dialog");
     if (storeError && ["save", "commit", "delete", "copy", "fav"].includes(a))
       return notice(storeError);
@@ -634,6 +749,7 @@ function createWidget(owner, field) {
         $("#grid").scrollTop = 0;
         break;
       case "select":
+        gridKey = null;
         selected.has(k) ? selected.delete(k) : selected.add(k);
         b.classList.toggle("chosen", selected.has(k));
         updateSelection();
@@ -746,7 +862,10 @@ function routeWheel(event) {
 app.registerExtension({
   name: "STRATA.LoRAManager",
   async init() {
-    window.addEventListener("wheel", routeWheel, {capture:true, passive:true});
+    window.addEventListener("wheel", routeWheel, {
+      capture: true,
+      passive: true,
+    });
     try {
       await load();
     } catch (e) {
@@ -771,4 +890,3 @@ app.registerExtension({
     node.size = [Math.max(452, node.size[0]), node.computeSize()[1]];
   },
 });
-
