@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 288 94" preserveAspectRatio="xMidYMid slice">
+ <defs>
+  <pattern id="mesh" width="36" height="18" patternUnits="userSpaceOnUse"><path d="M0 0L36 18M0 18L36 0" stroke="#424347" stroke-width=".65"/></pattern>
+  <pattern id="stripe" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(28)"><path d="M1 0V6" stroke="#8e8f91" stroke-width="2"/></pattern>
+  <path id="plate" d="M0 -23L50 0 0 23 -50 0Z"/>
+ </defs>
+ <rect width="288" height="94" fill="#202125"/><rect width="288" height="94" fill="url(#mesh)"/>
+ <g stroke="#818388" fill="none" stroke-width=".8">
+  <path d="M32 86L216 -6M46 94L246 -6M42 0L242 100M22 4L222 104M159 0V94" stroke-dasharray="3 4"/>
+  <path d="M63 14H104L124 24M192 69L215 80H278M213 34L249 16H288"/>
+ </g>
+ <path d="M54 10H83L79 18H50ZM226 76H265L261 84H222Z" fill="url(#stripe)"/>
+ <g transform="translate(159 33)" stroke-linejoin="bevel">
+  <use href="#plate" y="28" stroke="#aaabae" fill="#191a1d"/>
+  <use href="#plate" y="21" stroke="#e5e5df" fill="#292a2e"/>
+  <use href="#plate" y="14" stroke="#fffa00" fill="#fffa00"/>
+  <use href="#plate" y="7" stroke="#e5e5df" fill="#191a1d"/>
+  <use href="#plate" stroke="#ebebe7" stroke-width="1.6" fill="#383a3e"/>
+  <use href="#plate" transform="scale(.73)" fill="none" stroke="#818388"/>
+  <path d="M-20 0L0 -9 20 0 0 9Z" fill="#fffa00"/>
+ </g>
+</svg>
